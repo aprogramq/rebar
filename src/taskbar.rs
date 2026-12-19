@@ -179,7 +179,7 @@ struct Strip {
 impl Strip {
     fn new(taskbar: HWND) -> Result<Self> {
         Ok(Self {
-            window: Window::new_strip()?,
+            window: Window::new_strip(taskbar)?,
             taskbar,
             bounds: None,
             dirty: true,

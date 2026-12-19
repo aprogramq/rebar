@@ -497,7 +497,7 @@ impl Window {
             "Failed to register the workspace strip window"
         );
 
-        let window = Self::create(class.lpszClassName)?;
+        let window = Self::create(class.lpszClassName, ptr::null_mut())?;
         ensure!(
             unsafe { SetTimer(window.0, LAYOUT_TIMER, 500, None) } != 0,
             "Failed to start taskbar layout timer"
@@ -506,11 +506,11 @@ impl Window {
         Ok(window)
     }
 
-    fn new_strip() -> Result<Self> {
-        Self::create(STRIP_CLASS)
+    fn new_strip(taskbar: HWND) -> Result<Self> {
+        Self::create(STRIP_CLASS, taskbar)
     }
 
-    fn create(class: PCWSTR) -> Result<Self> {
+    fn create(class: PCWSTR, owner: HWND) -> Result<Self> {
         let instance = unsafe { GetModuleHandleW(ptr::null()) };
         let hwnd = unsafe {
             CreateWindowExW(
@@ -522,7 +522,7 @@ impl Window {
                 0,
                 0,
                 0,
-                ptr::null_mut(),
+                owner,
                 ptr::null_mut(),
                 instance,
                 ptr::null(),
