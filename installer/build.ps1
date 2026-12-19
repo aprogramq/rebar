@@ -2,7 +2,9 @@ param(
     [string]$WixPath,
 
     [ValidateSet('x64', 'arm64')]
-    [string[]]$Architecture = @('x64', 'arm64')
+    [string[]]$Architecture = @('x64', 'arm64'),
+
+    [string]$ReleaseVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,6 +25,10 @@ try {
     }
 
     $version = $metadata.packages[0].version
+    if ($ReleaseVersion) {
+        $version = $ReleaseVersion
+    }
+
     if ($version -notmatch '^\d+\.\d+\.\d+$') {
         throw "Version '$version' must contain three numeric components for Windows Installer."
     }

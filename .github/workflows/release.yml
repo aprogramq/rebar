@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: release
+  queue: max
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine release version
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $previousTag = gh release view --json tagName --jq .tagName
+          if ($LASTEXITCODE -ne 0 -or $previousTag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw 'Failed to determine the previous release version.'
+          }
+
+          git merge-base --is-ancestor HEAD $previousTag
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host 'This commit is already included in a published release.'
+            exit 0
+          }
+
+          if ($LASTEXITCODE -ne 1) {
+            throw 'Failed to compare the commit with the previous release.'
+          }
+
+          $previousVersion = [version]$previousTag.Substring(1)
+          $version = "$($previousVersion.Major).$($previousVersion.Minor).$($previousVersion.Build + 1)"
+
+          $existingTag = git tag --list "v$version"
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Failed to look up the next release tag.'
+          }
+
+          if ($existingTag) {
+            $tagCommit = git rev-list -n 1 $existingTag
+            if ($LASTEXITCODE -ne 0 -or $tagCommit -ne $env:GITHUB_SHA) {
+              throw "Tag $existingTag already points to another commit."
+            }
+          }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Build release
+        if: steps.release.outputs.version != ''
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Failed to install Rust targets.'
+          }
+
+          .\installer\build.ps1 -ReleaseVersion $env:RELEASE_VERSION
+
+      - name: Publish release
+        if: steps.release.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          $tag = "v$env:RELEASE_VERSION"
+          $directory = Join-Path 'target/dist' $env:RELEASE_VERSION
+          $assets = @(
+            Join-Path $directory "rebar-$env:RELEASE_VERSION-x64.exe"
+            Join-Path $directory "rebar-$env:RELEASE_VERSION-x64-installer.msi"
+            Join-Path $directory "rebar-$env:RELEASE_VERSION-arm64.exe"
+            Join-Path $directory "rebar-$env:RELEASE_VERSION-arm64-installer.msi"
+          )
+
+          gh release create $tag @assets --target $env:GITHUB_SHA --title $tag --generate-notes --latest
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to publish release $tag."
+          }
