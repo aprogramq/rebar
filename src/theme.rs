@@ -12,7 +12,6 @@ use windows_sys::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Theme {
     pub foreground: [u8; 3],
-    pub secondary: [u8; 3],
     pub surface: [u8; 3],
     pub accent: [u8; 3],
     pub dark: bool,
@@ -26,16 +25,14 @@ impl Theme {
 
         if dark {
             Self {
-                foreground: [255; 3],
-                secondary: [195; 3],
+                foreground: [195; 3],
                 surface: [255; 3],
                 accent,
                 dark,
             }
         } else {
             Self {
-                foreground: [26; 3],
-                secondary: [80; 3],
+                foreground: [80; 3],
                 surface: [0; 3],
                 accent,
                 dark,

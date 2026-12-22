@@ -1,14 +1,16 @@
-use std::{ffi::c_void, mem::size_of, ptr, slice};
+use std::{ffi::c_void, mem::size_of, ptr, slice, sync::OnceLock};
 
 use anyhow::{Result, bail, ensure};
 use windows_sys::{
     Win32::{
-        Foundation::RECT,
+        Foundation::{RECT, SIZE as TextSize},
+        Globalization::{SCRIPT_ANALYSIS, ScriptFreeCache, ScriptGetFontAlternateGlyphs},
         Graphics::Gdi::{
             ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
             CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
             DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-            DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE, FW_NORMAL, GdiFlush, HDC, HGDIOBJ,
+            DeleteDC, DeleteObject, DrawTextW, ETO_GLYPH_INDEX, ExtTextOutW, FF_DONTCARE,
+            FW_NORMAL, GdiFlush, GetGlyphIndicesW, GetTextExtentPointI, HDC, HGDIOBJ,
             OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
         },
         UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon, HICON, ICONINFO},
@@ -75,7 +77,33 @@ pub fn render(
     let dc = MemoryDc::new()?;
     let mut color = Bitmap::new(size, size)?;
     color.pixels().fill([0; 4]);
-    draw_label(dc.0, color.handle(), label, size)?;
+
+    let reference = if is_numeric_label(label) || style == IconStyle::Focused {
+        "1"
+    } else {
+        label
+    };
+
+    draw_label(dc.0, color.handle(), reference, size)?;
+    let (top, bottom) = label_padding(color.pixels(), size);
+    let centered_top = (top + bottom).div_ceil(2);
+
+    if style == IconStyle::Focused {
+        let digit_height = size - top - bottom;
+        draw_square(color.pixels(), size, centered_top, digit_height);
+    } else {
+        if label != reference {
+            color.pixels().fill([0; 4]);
+            draw_label(dc.0, color.handle(), label, size)?;
+        }
+
+        if top > centered_top {
+            color.pixels().rotate_left((top - centered_top) * size);
+        } else if top < centered_top {
+            color.pixels().rotate_right((centered_top - top) * size);
+        }
+    }
+
     colorize(color.pixels(), style, size, theme, hovered);
 
     Ok(color)
@@ -136,17 +164,53 @@ impl Drop for Icon {
     }
 }
 
-fn draw_label(dc: HDC, bitmap: HGDIOBJ, label: &str, size: usize) -> Result<()> {
-    let height = match label.chars().count() {
-        0 | 1 => 26,
-        2 => 20,
-        _ => 15,
+fn draw_square(pixels: &mut [[u8; 4]], size: usize, digit_top: usize, digit_height: usize) {
+    const SIDE_TO_DIGIT_HEIGHT: f32 = 1.10;
+    const NERD_FONT_SQUARE_RADIUS_RATIO: f32 = 209.0 / 750.0;
+
+    let digit_height = digit_height as f32;
+    let side = digit_height * SIDE_TO_DIGIT_HEIGHT;
+    let radius = side * NERD_FONT_SQUARE_RADIUS_RATIO;
+    let inner_half = side / 2.0 - radius;
+
+    let center_x = size as f32 / 2.0;
+    let center_y = digit_top as f32 + digit_height / 2.0;
+    let corner_offset = |position: usize, center: f32| {
+        let distance = (position as f32 + 0.5 - center).abs();
+        (distance - inner_half).max(0.0)
     };
+
+    for (y, row) in pixels.chunks_exact_mut(size).enumerate() {
+        let dy = corner_offset(y, center_y);
+
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let distance = corner_offset(x, center_x).hypot(dy);
+            let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
+
+            *pixel = [(coverage * 255.0).round() as u8; 4];
+        }
+    }
+}
+
+fn is_numeric_label(label: &str) -> bool {
+    !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn draw_label(dc: HDC, bitmap: HGDIOBJ, label: &str, size: usize) -> Result<()> {
+    let numeric = is_numeric_label(label);
+    let (height, width) = if numeric {
+        let digit_width = (size * 5 / 12).min((size - 2) / label.len());
+        (24, digit_width)
+    } else {
+        let height = if label.chars().count() == 1 { 26 } else { 20 };
+        (height, 0)
+    };
+
     let height = (height * size / SIZE) as i32;
     let font = GdiObject::new(unsafe {
         CreateFontW(
             -height,
-            0,
+            width as i32,
             0,
             0,
             FW_NORMAL as i32,
@@ -171,6 +235,25 @@ fn draw_label(dc: HDC, bitmap: HGDIOBJ, label: &str, size: usize) -> Result<()> 
         bail!("Failed to select icon font");
     }
 
+    unsafe {
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, 0x00ff_ffff);
+    }
+
+    if !numeric || !draw_tabular_digits(dc, label, size as i32) {
+        draw_text(dc, label, size);
+    }
+
+    unsafe {
+        GdiFlush();
+        SelectObject(dc, previous_font);
+        SelectObject(dc, previous_bitmap);
+    }
+
+    Ok(())
+}
+
+fn draw_text(dc: HDC, label: &str, size: usize) {
     let text: Vec<u16> = label.encode_utf16().collect();
     let mut bounds = RECT {
         left: 1,
@@ -180,8 +263,6 @@ fn draw_label(dc: HDC, bitmap: HGDIOBJ, label: &str, size: usize) -> Result<()> 
     };
 
     unsafe {
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, 0x00ff_ffff);
         DrawTextW(
             dc,
             text.as_ptr(),
@@ -189,19 +270,94 @@ fn draw_label(dc: HDC, bitmap: HGDIOBJ, label: &str, size: usize) -> Result<()> 
             &mut bounds,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
-        GdiFlush();
-        SelectObject(dc, previous_font);
-        SelectObject(dc, previous_bitmap);
+    }
+}
+
+fn draw_tabular_digits(dc: HDC, label: &str, size: i32) -> bool {
+    static DIGITS: OnceLock<Option<[u16; 10]>> = OnceLock::new();
+    let Some(digits) = DIGITS.get_or_init(|| tabular_glyphs(dc)) else {
+        return false;
+    };
+
+    let glyphs: Vec<u16> = label
+        .bytes()
+        .map(|digit| digits[(digit - b'0') as usize])
+        .collect();
+
+    let mut extent = TextSize { cx: 0, cy: 0 };
+    if unsafe { GetTextExtentPointI(dc, glyphs.as_ptr(), glyphs.len() as i32, &mut extent) } == 0 {
+        return false;
     }
 
-    Ok(())
+    unsafe {
+        ExtTextOutW(
+            dc,
+            (size - extent.cx) / 2,
+            (size - extent.cy) / 2,
+            ETO_GLYPH_INDEX,
+            ptr::null(),
+            glyphs.as_ptr(),
+            glyphs.len() as u32,
+            ptr::null(),
+        ) != 0
+    }
+}
+
+fn tabular_glyphs(dc: HDC) -> Option<[u16; 10]> {
+    let mut digits = [0; 10];
+    let count = unsafe { GetGlyphIndicesW(dc, w!("0123456789"), 10, digits.as_mut_ptr(), 0) };
+    if count != 10 {
+        return None;
+    }
+
+    let mut cache = ptr::null_mut();
+    let analysis: SCRIPT_ANALYSIS = unsafe { std::mem::zeroed() };
+
+    for digit in &mut digits {
+        let mut variants = [0; 2];
+        let mut count = 0;
+        let result = unsafe {
+            ScriptGetFontAlternateGlyphs(
+                dc,
+                &mut cache,
+                &analysis,
+                u32::from_le_bytes(*b"latn"),
+                0,
+                u32::from_le_bytes(*b"tnum"),
+                *digit,
+                variants.len() as i32,
+                variants.as_mut_ptr(),
+                &mut count,
+            )
+        };
+
+        if result >= 0 && count == 2 {
+            *digit = variants[1];
+        }
+    }
+
+    unsafe { ScriptFreeCache(&mut cache) };
+
+    Some(digits)
+}
+
+fn label_padding(pixels: &[[u8; 4]], size: usize) -> (usize, usize) {
+    let has_text = |row: &[[u8; 4]]| {
+        row.iter()
+            .any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0)
+    };
+
+    let rows = pixels.chunks_exact(size);
+    let top = rows.clone().position(has_text).unwrap_or(0);
+    let bottom = rows.rev().position(has_text).unwrap_or(0);
+
+    (top, bottom)
 }
 
 fn colorize(pixels: &mut [[u8; 4]], style: IconStyle, size: usize, theme: Theme, hovered: bool) {
-    let text_color = match style {
+    let color = match style {
         IconStyle::Focused => theme.accent,
-        IconStyle::Displayed => theme.foreground,
-        IconStyle::Inactive => theme.secondary,
+        IconStyle::Displayed | IconStyle::Inactive => theme.foreground,
     };
     let surface_alpha = theme.surface_alpha(hovered);
 
@@ -209,13 +365,18 @@ fn colorize(pixels: &mut [[u8; 4]], style: IconStyle, size: usize, theme: Theme,
         let x = index % size;
         let y = index / size;
         let coverage = pixel[0].max(pixel[1]).max(pixel[2]);
+        let text_alpha = match style {
+            IconStyle::Focused | IconStyle::Displayed => coverage,
+            IconStyle::Inactive => coverage.div_ceil(2),
+        };
 
         let background_alpha = if inside_background(x, y, size) {
             surface_alpha
         } else {
             0
         };
-        *pixel = blend_text(text_color, coverage, theme.surface, background_alpha);
+
+        *pixel = blend_text(color, text_alpha, theme.surface, background_alpha);
     }
 }
 
