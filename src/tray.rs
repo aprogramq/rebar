@@ -5,13 +5,14 @@ use uuid::Uuid;
 use windows_sys::{
     Win32::{
         Foundation::HWND,
+        System::LibraryLoader::GetModuleHandleW,
         UI::{
             Shell::{
                 NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
                 NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
                 Shell_NotifyIconW,
             },
-            WindowsAndMessaging::WM_APP,
+            WindowsAndMessaging::{HICON, LoadIconW, WM_APP},
         },
     },
     core::GUID,
@@ -24,6 +25,9 @@ use crate::{
 };
 
 pub const CALLBACK_MESSAGE: u32 = WM_APP + 1;
+const REBAR_ID: u16 = 0;
+const REBAR_GUID: Uuid = Uuid::from_u128(0x9aafc6d9_0b03_4df7_85f3_3e6a72370cef);
+const REBAR_ICON_RESOURCE: u16 = 1;
 const ICON_NAMESPACE: Uuid = Uuid::from_u128(0xa486da05_6cab_4ecb_b43a_1797a55c6e6f);
 
 pub struct Tray {
@@ -35,11 +39,30 @@ pub struct Tray {
 
 impl Tray {
     pub fn new(hwnd: HWND, theme: Theme) -> Self {
-        Self {
+        let tray = Self {
             hwnd,
             entries: Vec::new(),
             next_id: 1,
             theme,
+        };
+        tray.add_rebar_icon();
+
+        tray
+    }
+
+    fn add_rebar_icon(&self) {
+        let instance = unsafe { GetModuleHandleW(ptr::null()) };
+        let icon = unsafe { LoadIconW(instance, REBAR_ICON_RESOURCE as usize as *const u16) };
+        if icon.is_null() {
+            eprintln!("Failed to load the Rebar icon");
+            return;
+        }
+
+        let mut data = notification(self.hwnd, REBAR_ID, REBAR_GUID);
+        set_icon(&mut data, icon, "Rebar");
+
+        if let Err(error) = add_icon(&mut data) {
+            eprintln!("Rebar tray: {error:#}");
         }
     }
 
@@ -81,6 +104,8 @@ impl Tray {
     }
 
     pub fn restore(&mut self) {
+        self.add_rebar_icon();
+
         for entry in &mut self.entries {
             entry.installed = false;
             entry.refresh(self.hwnd, self.theme);
@@ -106,10 +131,16 @@ impl Tray {
     }
 
     pub fn return_focus(&self, id: u16) {
-        if let Some(entry) = self.entries.iter().find(|entry| entry.id == id) {
-            let data = entry.notification(self.hwnd);
-            unsafe { Shell_NotifyIconW(NIM_SETFOCUS, &data) };
-        }
+        let data = if id == REBAR_ID {
+            notification(self.hwnd, REBAR_ID, REBAR_GUID)
+        } else {
+            let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
+                return;
+            };
+            entry.notification(self.hwnd)
+        };
+
+        unsafe { Shell_NotifyIconW(NIM_SETFOCUS, &data) };
     }
 
     fn allocate_id(&mut self) -> Option<u16> {
@@ -127,9 +158,10 @@ impl Tray {
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        for entry in &self.entries {
-            entry.remove(self.hwnd);
-        }
+        self.clear();
+
+        let data = notification(self.hwnd, REBAR_ID, REBAR_GUID);
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
     }
 }
 
@@ -141,14 +173,7 @@ struct TrayEntry {
 
 impl TrayEntry {
     fn notification(&self, hwnd: HWND) -> NOTIFYICONDATAW {
-        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-        data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-        data.hWnd = hwnd;
-        data.uID = u32::from(self.id);
-        data.uFlags = NIF_GUID;
-        data.guidItem = GUID::from_u128(self.presentation.guid.as_u128());
-
-        data
+        notification(hwnd, self.id, self.presentation.guid)
     }
 
     fn refresh(&mut self, hwnd: HWND, theme: Theme) {
@@ -161,48 +186,68 @@ impl TrayEntry {
         let visual = &self.presentation.visual;
         let icon = Icon::new(&visual.label, visual.style, theme)?;
         let mut data = self.notification(hwnd);
-
-        data.uFlags |= NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
-        data.uCallbackMessage = CALLBACK_MESSAGE;
-        data.hIcon = icon.handle();
-
-        let mut offset = 0;
-        for character in visual.tooltip.chars() {
-            let mut units = [0; 2];
-            let encoded = character.encode_utf16(&mut units);
-
-            if offset + encoded.len() >= data.szTip.len() {
-                break;
-            }
-            data.szTip[offset..offset + encoded.len()].copy_from_slice(encoded);
-            offset += encoded.len();
-        }
+        set_icon(&mut data, icon.handle(), &visual.tooltip);
 
         if self.installed && unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
             return Ok(());
         }
 
         self.installed = false;
-        ensure!(
-            unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0,
-            "Failed to add notification icon"
-        );
-
-        data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        if unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) } == 0 {
-            self.remove(hwnd);
-            anyhow::bail!("Failed to set notification icon version");
-        }
-
+        add_icon(&mut data)?;
         self.installed = true;
+
         Ok(())
     }
 
     fn remove(&self, hwnd: HWND) {
-        let mut data = self.notification(hwnd);
-        data.hIcon = ptr::null_mut();
+        let data = self.notification(hwnd);
         unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
     }
+}
+
+fn notification(hwnd: HWND, id: u16, guid: Uuid) -> NOTIFYICONDATAW {
+    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = hwnd;
+    data.uID = u32::from(id);
+    data.uFlags = NIF_GUID;
+    data.guidItem = GUID::from_u128(guid.as_u128());
+
+    data
+}
+
+fn set_icon(data: &mut NOTIFYICONDATAW, icon: HICON, tooltip: &str) {
+    data.uFlags |= NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+    data.uCallbackMessage = CALLBACK_MESSAGE;
+    data.hIcon = icon;
+
+    let mut offset = 0;
+    for character in tooltip.chars() {
+        let mut units = [0; 2];
+        let encoded = character.encode_utf16(&mut units);
+
+        if offset + encoded.len() >= data.szTip.len() {
+            break;
+        }
+
+        data.szTip[offset..offset + encoded.len()].copy_from_slice(encoded);
+        offset += encoded.len();
+    }
+}
+
+fn add_icon(data: &mut NOTIFYICONDATAW) -> Result<()> {
+    ensure!(
+        unsafe { Shell_NotifyIconW(NIM_ADD, data) } != 0,
+        "Failed to add notification icon"
+    );
+
+    data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    if unsafe { Shell_NotifyIconW(NIM_SETVERSION, data) } == 0 {
+        unsafe { Shell_NotifyIconW(NIM_DELETE, data) };
+        anyhow::bail!("Failed to set notification icon version");
+    }
+
+    Ok(())
 }
 
 pub fn presentations(state: &WorkspaceState) -> Vec<Presentation> {
